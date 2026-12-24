@@ -171,27 +171,58 @@ def parse_flolive_status(record):
     return None
 
 
+SUBSCRIBER_LIST_PASSES = 6   # see fetch_all_subscribers
+
+
+async def _list_subscribers_once(session, headers, customer_id):
+    page, rows = 0, []
+    while True:
+        async with session.get(
+            f"{FLOLIVE['url']}/api/v2/customer/{customer_id}/subscriber",
+            headers=headers,
+            params={"page": page, "size": PAGE_SIZE},
+            timeout=ClientTimeout(total=60)
+        ) as r:
+            r.raise_for_status()
+            data = await r.json()
+        if data.get("errorMessage"):
+            raise RuntimeError(f"FloLive getSubscribers failed: {data['errorMessage']}")
+        content = data.get("content") or []
+        rows.extend(content)
+        if len(content) != PAGE_SIZE:
+            break
+        page += 1
+    return rows
+
+
 async def fetch_all_subscribers(token, customer_id):
+    # FloLive's paged list is not in a stable order: between one page request
+    # and the next some SIMs move, so a single pass returns a few SIMs twice
+    # and silently misses the same number of others. Seen in the run logs:
+    # the list always holds 6,653 records, but the unique ICCIDs in one pass
+    # were 6,546 / 6,563 / 6,641 / 6,550 / 6,639 on different days - up to
+    # 107 SIMs missing from a day's report. The list is therefore read
+    # several times and the results combined until every record is accounted
+    # for (or SUBSCRIBER_LIST_PASSES is reached).
     headers = {"Authorization": f"Bearer {token}"}
-    page = 0
-    rows = []
+    by_iccid, rows, expected = {}, [], 0
     async with aiohttp.ClientSession() as session:
-        while True:
-            async with session.get(
-                f"{FLOLIVE['url']}/api/v2/customer/{customer_id}/subscriber",
-                headers=headers,
-                params={"page": page, "size": PAGE_SIZE},
-                timeout=ClientTimeout(total=60)
-            ) as r:
-                r.raise_for_status()
-                data = await r.json()
-            if data.get("errorMessage"):
-                raise RuntimeError(f"FloLive getSubscribers failed: {data['errorMessage']}")
-            content = data.get("content") or []
-            rows.extend(content)
-            if len(content) != PAGE_SIZE:
+        for attempt in range(1, SUBSCRIBER_LIST_PASSES + 1):
+            pass_rows = await _list_subscribers_once(session, headers, customer_id)
+            expected = max(expected, len(pass_rows))
+            for rec in pass_rows:
+                key = str(rec.get("iccid") if isinstance(rec, dict) else None).strip()
+                if key not in by_iccid:
+                    by_iccid[key] = rec
+            print(f"  subscriber list pass {attempt}: {len(pass_rows)} records, "
+                  f"{len(by_iccid)} unique SIMs so far")
+            if len(by_iccid) >= expected:
                 break
-            page += 1
+        else:
+            print(f"⚠️ After {SUBSCRIBER_LIST_PASSES} passes the FloLive list still shows only "
+                  f"{len(by_iccid)} unique SIMs for {expected} records — the rest are either "
+                  f"real duplicates or still being missed.")
+    rows = list(by_iccid.values())
 
     if rows:
         print(f"--- Sample fields available directly from FloLive /subscriber (record 1 of {len(rows)}) ---")
