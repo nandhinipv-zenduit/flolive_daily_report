@@ -1,4 +1,5 @@
 import os
+import re
 import csv
 import json
 import time
@@ -11,7 +12,6 @@ from urllib.parse import quote
 from aiohttp import ClientTimeout, TCPConnector
 from aiolimiter import AsyncLimiter
 from asyncio import Semaphore
-from tqdm.asyncio import tqdm_asyncio
 
 # ==========================================================
 # WHAT THIS IS
@@ -56,17 +56,25 @@ from tqdm.asyncio import tqdm_asyncio
 # COMPANY_QUERY-style env vars isn't needed here (FloLive has no equivalent
 # required filter), but the pattern is consistent with the other scripts.
 # ==========================================================
-# NOTES / THINGS TO CONFIRM ON YOUR FIRST RUN:
-#   - The subscriber status field name is unconfirmed - fetch_all_subscribers()
-#     prints a sample record and tries a candidate list
-#     (status/state/simStatus/subscriberStatus). Tell me the real key if it
-#     doesn't match and I'll hardcode it.
-#   - The ICCID field name in a subscriber record is likewise assumed to be
-#     "iccid" (lowercase) - the printed sample record will confirm/correct
-#     this.
-#   - The "Zenduit Devices" Zoho Analytics view column names are
-#     auto-detected the same way as the other scripts - check the
-#     "Column match — Zenduit Devices (analytics): {...}" line on first run.
+# WHAT WAS FIXED ON 24 DEC 2026
+# ==========================================================
+#   1) Rate-limited usage calls (HTTP 429) were never retried, so a few SIMs
+#      lost their usage every day. They are now retried.
+#   2) A failed usage call is left BLANK instead of being stored as 0 MB,
+#      and the run FAILS (red) if more than 5% of SIMs have no usage.
+#   3) Usage can come back once per customer level the SIM sits under; the
+#      largest level is used so it is never double counted (same rule as
+#      the FloLive overconsumption report).
+#   4) SIMs are matched to Zenduit Devices on the first 19 digits of the
+#      ICCID (see _iccid_key), preferring an Active device.
+#   5) The run stops before the upload when a Zoho lookup comes back empty,
+#      instead of replacing the table with blank customer names (this
+#      happened on 23 Dec 2026 while the run showed green).
+#
+# ⚠️ ONE-TIME STEP IN ZOHO ANALYTICS (table FloLive_daily_report): the ICCID
+# column was auto-detected as "Positive Number", so every 20-digit ICCID
+# overflows and is stored as 9223372036854775807 (about 1,000 rows on
+# 22 Dec 2026). Change it to Plain Text. The script cannot do that itself.
 # ==========================================================
 # ==========================================================
 # CONFIG
@@ -82,8 +90,26 @@ FLOLIVE = {
     "password": os.getenv("FLOLIVE_PASSWORD", ""),
 }
 PAGE_SIZE = 2000            # matches the FloliveService TS default page size
+# 15 requests per second gives a run of about 8 minutes. On 23 Dec 2026 that
+# rate drew a rate-limit (429) reply for 7 of 6,550 SIMs; those are now
+# retried instead of being lost, so the rate is kept.
 MAX_RPS = 15
 CONCURRENT_REQUESTS = 15
+USAGE_RETRIES = 5           # per SIM, on 429 / 5xx / network errors
+PROGRESS_EVERY_SECONDS = 30
+# If more than this share of SIMs returns no usage the run is marked FAILED.
+MAX_USAGE_FAILED_SHARE = 0.05
+
+
+def _iccid_key(value):
+    """Key used to match a carrier ICCID to the SIM stored in Zenduit Devices.
+    The same SIM is written two ways: 19 digits or 20 digits with the check
+    digit on the end, sometimes with a trailing 'F'. Comparing the first 19
+    digits matches both. Same rule as the overconsumption reports."""
+    digits = re.sub(r"\D", "", "" if value is None else str(value))
+    if len(digits) >= 19:
+        return digits[:19]
+    return digits or None
 
 
 # ==========================================================
@@ -181,59 +207,148 @@ async def fetch_all_subscribers(token, customer_id):
         print("⚠️ Couldn't find an ICCID column on FloLive subscriber records — see sample record above.")
         return pd.DataFrame(columns=["ICCID", "SIM_Status"])
 
+    # Records with no ICCID can't be queried or matched; drop them rather
+    # than carrying a literal "None" through the report.
+    df = df[df[iccid_col].notna()].copy()
     df["ICCID"] = df[iccid_col].astype(str).str.strip()
+    df = df[~df["ICCID"].isin(["", "None", "nan"])]
     df["SIM_Status"] = df.apply(lambda row: parse_flolive_status(row.to_dict()), axis=1)
-    return df[["ICCID", "SIM_Status"]].drop_duplicates(subset=["ICCID"], keep="first")
+    out = df[["ICCID", "SIM_Status"]].drop_duplicates(subset=["ICCID"], keep="first")
+    if len(out) != len(rows):
+        print(f"ℹ️ {len(rows)} subscriber records -> {len(out)} unique ICCIDs "
+              f"(duplicates / records without an ICCID removed).")
+    return out
 
 
 # ==========================================================
 # FLOLIVE USAGE (single day) — ported from FloliveService.getUsage(),
 # fetched concurrently per SIM with a rate-limit/semaphore pattern.
 # ==========================================================
+_usage_stats = {"multi_customer": 0, "levels_differ": 0}
+
+
 def parse_flolive_usage(payload):
+    """Returns the SIM's usage for the day in MB.
+
+    The response can hold the SAME usage more than once: one entry per
+    customer level the SIM sits under (seen live on 9 Nov 2026: 172.82 MB
+    under 'Zenduit' and 172.82 MB again under 'WEX INC'). Entries are added
+    up per customer and the largest customer total is used, so usage is
+    never double counted and never depends on which level is listed first."""
     if not isinstance(payload, dict):
         return None
     content = payload.get("content")
-    if not content or not isinstance(content, list) or not content[0]:
+    if not content or not isinstance(content, list):
         return 0.0
-    return content[0].get("quantity")
 
-
-async def fetch_sim_usage_row(session, limiter, sem, token, iccid, day):
-    headers = {"Authorization": f"Bearer {token}"}
-    async with limiter, sem:
+    per_customer = {}
+    for entry in content:
+        if not isinstance(entry, dict) or entry.get("quantity") is None:
+            continue
         try:
-            async with session.post(
-                f"{FLOLIVE['url']}/api/v2/subscriber/iccid/{iccid}/usage",
-                headers=headers,
-                json={
-                    "fromDate": day.strftime("%Y-%m-%d"),
-                    "toDate": day.strftime("%Y-%m-%d"),
-                    "service": "DATA",
-                    "unit": "MB",
-                },
-            ) as r:
-                if r.status != 200:
-                    return {"ICCID": iccid, "FloLive_MB_Usage": None, "Usage_Fetch_Error": str(r.status)}
-                payload = await r.json()
-        except Exception as e:
-            return {"ICCID": iccid, "FloLive_MB_Usage": None, "Usage_Fetch_Error": f"exception: {e}"}
-    if payload.get("errorMessage"):
-        return {"ICCID": iccid, "FloLive_MB_Usage": None, "Usage_Fetch_Error": str(payload["errorMessage"])}
-    return {"ICCID": iccid, "FloLive_MB_Usage": parse_flolive_usage(payload), "Usage_Fetch_Error": None}
+            qty = float(entry["quantity"])
+        except (TypeError, ValueError):
+            continue
+        key = entry.get("customerId") or entry.get("customerName") or "_"
+        per_customer[key] = per_customer.get(key, 0.0) + qty
+    if not per_customer:
+        return 0.0
+
+    totals = list(per_customer.values())
+    if len(totals) > 1:
+        _usage_stats["multi_customer"] += 1
+        if max(totals) - min(totals) > 0.01 * max(totals):
+            _usage_stats["levels_differ"] += 1
+    return max(totals)
+
+
+_RETRYABLE = {429, 500, 502, 503, 504}
+
+
+async def fetch_sim_usage_row(session, limiter, sem, token, iccid, day, progress=None):
+    headers = {"Authorization": f"Bearer {token}"}
+    body = {
+        "fromDate": day.strftime("%Y-%m-%d"),
+        "toDate": day.strftime("%Y-%m-%d"),
+        "service": "DATA",
+        "unit": "MB",
+    }
+    error = None
+    try:
+        for attempt in range(1, USAGE_RETRIES + 1):
+            retry = False
+            async with limiter, sem:
+                try:
+                    async with session.post(
+                        f"{FLOLIVE['url']}/api/v2/subscriber/iccid/{iccid}/usage",
+                        headers=headers,
+                        json=body,
+                    ) as r:
+                        if r.status == 200:
+                            payload = await r.json()
+                            if payload.get("errorMessage"):
+                                return {"ICCID": iccid, "FloLive_MB_Usage": None,
+                                        "Usage_Fetch_Error": str(payload["errorMessage"])}
+                            return {"ICCID": iccid, "FloLive_MB_Usage": parse_flolive_usage(payload),
+                                    "Usage_Fetch_Error": None}
+                        error = str(r.status)
+                        retry = r.status in _RETRYABLE
+                except Exception as e:
+                    error, retry = f"exception: {type(e).__name__}: {e}", True
+            # back off outside the semaphore so other SIMs keep moving
+            if retry and attempt < USAGE_RETRIES:
+                if progress is not None:
+                    progress["retries"] += 1
+                await asyncio.sleep(min(30, 2 ** attempt))
+                continue
+            break
+        return {"ICCID": iccid, "FloLive_MB_Usage": None, "Usage_Fetch_Error": error}
+    finally:
+        if progress is not None:
+            progress["done"] += 1
 
 
 async def fetch_all_usage(token, iccids, day):
+    iccids = [i for i in iccids if i]
     timeout = ClientTimeout(sock_connect=20, sock_read=60)
     connector = TCPConnector(limit=CONCURRENT_REQUESTS)
     limiter = AsyncLimiter(MAX_RPS, 1)
     sem = Semaphore(CONCURRENT_REQUESTS)
+    columns = ["ICCID", "FloLive_MB_Usage", "Usage_Fetch_Error"]
+
+    # Progress is printed as ordinary log lines: GitHub's live log only shows
+    # completed lines, which a self-redrawing progress bar never produces.
+    progress = {"done": 0, "retries": 0}
+    total = len(iccids)
+    started = time.time()
+
+    async def _report():
+        while True:
+            await asyncio.sleep(PROGRESS_EVERY_SECONDS)
+            done = progress["done"]
+            elapsed = time.time() - started
+            rate = done / elapsed if elapsed else 0
+            left = (total - done) / rate / 60 if rate else float("nan")
+            print(f"  FloLive progress: {done:,} of {total:,} SIMs ({done / max(1, total):.0%}) | "
+                  f"{elapsed / 60:.1f} min elapsed, about {left:.0f} min left | "
+                  f"{progress['retries']} retries", flush=True)
+
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-        tasks = [fetch_sim_usage_row(session, limiter, sem, token, iccid, day) for iccid in iccids]
-        results = []
-        for f in tqdm_asyncio.as_completed(tasks, total=len(tasks), desc="Fetching FloLive usage"):
-            results.append(await f)
-        return pd.DataFrame(results)
+        reporter = asyncio.create_task(_report())
+        try:
+            results = await asyncio.gather(*[
+                fetch_sim_usage_row(session, limiter, sem, token, iccid, day, progress)
+                for iccid in iccids
+            ])
+        finally:
+            reporter.cancel()
+    print(f"  FloLive fetch finished: {total:,} SIMs in {(time.time() - started) / 60:.1f} min, "
+          f"{progress['retries']} retries", flush=True)
+    if _usage_stats["multi_customer"]:
+        print(f"ℹ️ SIMs whose usage came back under more than one customer level: "
+              f"{_usage_stats['multi_customer']} (largest level used, not the sum); "
+              f"{_usage_stats['levels_differ']} of them had different amounts per level.")
+    return pd.DataFrame(results, columns=columns)
 
 
 # ==========================================================
@@ -421,7 +536,7 @@ def _parse_zoho_export(text):
     return list(csv.DictReader(text.splitlines()))
 
 
-def fetch_analytics_view(token, view_id, label, retries=2, timeout_seconds=ZOHO_ANALYTICS_EXPORT_TIMEOUT_SECONDS):
+def fetch_analytics_view(token, view_id, label, retries=3, timeout_seconds=ZOHO_ANALYTICS_EXPORT_TIMEOUT_SECONDS):
     """
     Runs a Zoho Analytics bulk export job and returns the parsed rows as a
     list of dicts (empty list on failure).
@@ -444,12 +559,16 @@ def fetch_analytics_view(token, view_id, label, retries=2, timeout_seconds=ZOHO_
         except Exception as e:
             last_err = e
             print(f"⚠️ Zoho Analytics export for '{label}' failed on attempt {attempt}/{retries}: {e}")
+            if attempt < retries:
+                time.sleep(20 * attempt)
     print(f"⚠️ Zoho Analytics export for '{label}' failed after {retries} attempt(s) — "
           f"giving up. Last error: {last_err}")
     return []
 
 
-_ZENDUIT_DEVICE_COLUMNS = ["ICCID", "AccountId", "Device_Serial", "Zenduit_Data_Plan",
+# ICCID_KEY is only used to match SIMs (see _iccid_key) and is dropped before
+# the upload, so the Zoho table keeps exactly the columns it had.
+_ZENDUIT_DEVICE_COLUMNS = ["ICCID_KEY", "AccountId", "Device_Serial", "Zenduit_Data_Plan",
                            "CompanyName", "Zenduit_Usage_MB", "Zenduit_BillingStatus"]
 
 
@@ -520,18 +639,22 @@ def fetch_zenduit_devices_analytics(token):
         df[col_map["Zenduit_BillingStatus"]] if col_map["Zenduit_BillingStatus"] else None
     )
 
-    total_rows, unique_iccids = len(out), out["ICCID"].nunique()
-    if total_rows != unique_iccids:
-        print(f"ℹ️ Zenduit Devices (analytics) has {total_rows} rows for only "
-              f"{unique_iccids} unique ICCIDs — keeping the highest-Zenduit_Data_Plan "
-              f"row per ICCID (same tie-break the other scripts use). If that's wrong "
-              f"for this view (e.g. it's usage history, not one row per device), tell "
-              f"me and I'll change the tie-break/aggregation.")
+    # Match on the 19-digit key, and where one SIM sits on several device
+    # rows prefer an Active device, then the highest data plan.
+    out["ICCID_KEY"] = out["ICCID"].map(_iccid_key)
+    out = out[out["ICCID_KEY"].notna()].drop(columns=["ICCID"])
+    total_rows, unique_sims = len(out), out["ICCID_KEY"].nunique()
+    if total_rows != unique_sims:
+        print(f"ℹ️ Zenduit Devices (analytics) has {total_rows} rows with a SIM for only "
+              f"{unique_sims} unique SIMs — keeping an Active device first, then the "
+              f"highest Zenduit_Data_Plan.")
+    out["_active"] = out["Zenduit_BillingStatus"].astype(str).str.strip().str.lower().eq("active")
     out = (
-        out.sort_values("Zenduit_Data_Plan", ascending=False)
-           .drop_duplicates(subset=["ICCID"], keep="first")
+        out.sort_values(["_active", "Zenduit_Data_Plan"], ascending=False)
+           .drop_duplicates(subset=["ICCID_KEY"], keep="first")
+           .drop(columns=["_active"])
     )
-    return out
+    return out[_ZENDUIT_DEVICE_COLUMNS]
 
 
 def fetch_account_name_lookup(token):
@@ -777,6 +900,8 @@ def _print_run_summary(df_base, df_no_customer_in_zenduone):
     unmapped_iccid_count = df_no_customer_in_zenduone.shape[0]
     print(f"📊 ICCIDs without a matching row in the Zenduit Devices (analytics) view: {unmapped_iccid_count}")
     fail_count = int(df_base["Usage_Fetch_Error"].notna().sum())
+    usage = pd.to_numeric(df_base["FloLive_MB_Usage"], errors="coerce")
+    print(f"📊 Total FloLive usage: {usage.sum():,.2f} MB across {int((usage > 0).sum())} SIMs")
     if fail_count:
         print(f"⚠️ {fail_count} SIM(s) failed to return FloLive usage — see Usage_Fetch_Error column (not counted as 0)")
     print(df_base["SIM_Status"].value_counts(dropna=False))
@@ -824,9 +949,12 @@ async def main():
     print(f"✅ Zenduit devices (analytics) fetched: {len(df_z_devices)}")
 
     # Step 1: FloLive (ICCID) <-> Zoho Analytics "Zenduit Devices" view,
-    # which supplies AccountId, Device_Serial, Zenduit_Data_Plan,
-    # CompanyName, and Zenduit_Usage_MB / Zenduit_BillingStatus in one merge.
-    df_base = df_base.merge(df_z_devices, on="ICCID", how="left")
+    # matched on the first 19 digits of the ICCID (see _iccid_key).
+    df_base["ICCID_KEY"] = df_base["ICCID"].map(_iccid_key)
+    df_base = df_base.merge(df_z_devices, on="ICCID_KEY", how="left")
+    device_keys = set(df_z_devices["ICCID_KEY"].dropna())
+    print(f"✅ SIMs matched to a Zenduit device: "
+          f"{int(df_base['ICCID_KEY'].isin(device_keys).sum())} of {len(df_base)}")
     df_base["Zenduit_Usage_MB"] = _numeric_fillna(df_base["Zenduit_Usage_MB"])
 
     # Step 2: AccountId -> Account Name via the Zoho Analytics Accounts table.
@@ -834,14 +962,32 @@ async def main():
     print(f"✅ Account Name lookup merged: "
           f"{df_base['Analytics_Customer_Name'].notna().sum()} / {len(df_base)} SIMs matched")
 
-    df_base["FloLive_MB_Usage"] = _numeric_fillna(df_base["FloLive_MB_Usage"])
+    # A SIM whose usage call failed keeps a BLANK usage, not 0, so a failure
+    # can never be read as "used nothing". Usage_Fetch_Error says why.
+    df_base["FloLive_MB_Usage"] = pd.to_numeric(df_base["FloLive_MB_Usage"], errors="coerce")
+    usage_failed = df_base["Usage_Fetch_Error"].notna() | df_base["FloLive_MB_Usage"].isna()
+    df_base.loc[usage_failed & df_base["Usage_Fetch_Error"].isna(), "Usage_Fetch_Error"] = "no usage returned"
     df_base["Zenduit_Data_Plan"] = _numeric_fillna(df_base["Zenduit_Data_Plan"])
 
-    device_iccids = set(df_z_devices["ICCID"].dropna().astype(str).str.strip())
     df_no_customer_in_zenduone = df_base[
-        df_base["ICCID"].notna() &
-        ~df_base["ICCID"].astype(str).str.strip().isin(device_iccids)
-        ]
+        df_base["ICCID"].notna() & ~df_base["ICCID_KEY"].isin(device_keys)
+    ].drop(columns=["ICCID_KEY"])
+    df_base = df_base.drop(columns=["ICCID_KEY"])
+
+    # Stop BEFORE the upload when a Zoho lookup came back empty: the upload
+    # replaces the whole table, so going ahead would wipe every customer and
+    # device name that yesterday's good run stored.
+    lookup_problems = []
+    if df_z_devices.empty:
+        lookup_problems.append("Zenduit Devices")
+    if df_account_name_lookup.empty:
+        lookup_problems.append("Accounts")
+    if lookup_problems:
+        _print_run_summary(df_base, df_no_customer_in_zenduone)
+        raise RuntimeError(
+            f"Zoho Analytics lookup returned no rows for: {', '.join(lookup_problems)}. "
+            f"Table '{ZOHO_TARGET_TABLE_NAME}' was NOT replaced, so yesterday's data is still there."
+        )
 
     # ===== PUSH THE COMBINED TABLE INTO ZOHO ANALYTICS =====
     # Zoho is now the ONLY output (no Excel), which changes the failure
@@ -859,6 +1005,17 @@ async def main():
         print(f"❌ Zoho Analytics upload FAILED: {e}")
         raise
     _print_run_summary(df_base, df_no_customer_in_zenduone)
+
+    # The table is loaded either way (the SIM list and device mapping are
+    # still valid), but a run where usage is largely missing must not be green.
+    failed_share = float(usage_failed.mean()) if len(df_base) else 0.0
+    if failed_share > MAX_USAGE_FAILED_SHARE:
+        top = df_base.loc[usage_failed, "Usage_Fetch_Error"].astype(str).str[:80].value_counts().head(3).to_dict()
+        raise RuntimeError(
+            f"FloLive usage failed for {int(usage_failed.sum())} of {len(df_base)} SIMs "
+            f"({failed_share:.0%}); most common errors: {top}. The table was loaded with "
+            f"those usage values left blank."
+        )
 
 
 if __name__ == "__main__":
